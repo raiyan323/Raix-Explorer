@@ -1,0 +1,18 @@
+[package]
+name = "raix-explorer"
+version = "0.1.0"
+edition = "2024"
+description = "A fast file manager for your desktop"
+
+[dependencies]
+gpui = "0.2.2"
+ignore = "0.4"
+nucleo-matcher = "0.3"
+rayon = "1"
+trash = "5"
+
+[profile.release]
+lto = "thin"
+strip = true
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }

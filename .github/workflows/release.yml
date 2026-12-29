@@ -1,0 +1,52 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang pkg-config imagemagick \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev \
+            libssl-dev libzstd-dev
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          OUTPUT: raix-explorer-x86_64.AppImage
+        run: |
+          if [ -f assets/raix-explorer.svg ]; then
+            ICON=assets/raix-explorer.svg
+          else
+            ICON=/tmp/raix-explorer.png
+            convert assets/raix-explorer.png -resize 256x256 -background none \
+              -gravity center -extent 256x256 "$ICON"
+          fi
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage
+          ./linuxdeploy-x86_64.AppImage --appdir AppDir \
+            --executable target/release/raix-explorer \
+            --desktop-file packaging/raix-explorer.desktop \
+            --icon-file "$ICON" \
+            --output appimage
+          tar -czf raix-explorer-x86_64-linux.tar.gz -C target/release raix-explorer
+          sha256sum *.tar.gz raix-explorer-x86_64.AppImage > SHA256SUMS
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --generate-notes \
+            raix-explorer-x86_64.AppImage raix-explorer-x86_64-linux.tar.gz SHA256SUMS

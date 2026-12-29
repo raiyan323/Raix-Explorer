@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Raix Explorer
+Comment=A fast file manager
+Exec=raix-explorer
+Icon=raix-explorer
+Categories=System;FileManager;
+StartupWMClass=raix-explorer
+Terminal=false
