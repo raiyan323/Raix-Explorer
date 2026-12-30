@@ -7,7 +7,7 @@ mod ui;
 use gpui::{prelude::*, *};
 use search::Entry;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
@@ -27,6 +27,20 @@ struct Files {
     index: Arc<Vec<Entry>>, results: Vec<(PathBuf, bool)>, picked: usize, cancel: Arc<AtomicBool>,
     side_on: bool, info_on: bool, side_w: f32, info_w: f32, drag: Option<bool>,
 }
+
+/// The index stays in memory only while someone is using it.
+static CACHE: std::sync::Mutex<std::sync::Weak<Vec<Entry>>> =
+    std::sync::Mutex::new(std::sync::Weak::new());
+
+fn shared_index(file: &Path) -> Arc<Vec<Entry>> {
+    let mut cache = CACHE.lock().unwrap();
+    if let Some(index) = cache.upgrade() { return index; }
+    let index = Arc::new(search::load(file).unwrap_or_default());
+    *cache = Arc::downgrade(&index);
+    index
+}
+
+fn index_file(home: &Path) -> PathBuf { home.join(".cache/raix-files/search/index.bin") }
 
 fn human(n: u64) -> String {
     match n {
@@ -78,7 +92,13 @@ impl Files {
     fn current(&self) -> Option<&Item> { self.shown.get(self.selected).map(|&i| &self.items[i]) }
     fn path(&self) -> Option<PathBuf> { self.current().map(|i| i.path.clone()) }
 
+    fn drop_index(&mut self) {
+        self.index = Arc::default();
+        self.results = Vec::new();
+    }
+
     fn show(&mut self, dir: PathBuf) {
+        self.drop_index();
         self.dir = dir;
         self.mode = Mode::Browse;
         self.status.clear();
@@ -130,6 +150,7 @@ impl Files {
     }
 
     fn open(&mut self, path: PathBuf) {
+        self.drop_index();
         if path.is_dir() {
             self.go(path);
         } else if let Err(e) = spawn(Command::new("xdg-open").arg(path)) {
@@ -184,7 +205,7 @@ impl Files {
             _ => String::new(),
         };
         self.mode = mode;
-        self.results.clear();
+        self.drop_index();
         self.picked = 0;
     }
 
@@ -221,20 +242,22 @@ impl Files {
         self.status = result.err().map(|e| e.to_string()).unwrap_or_default();
     }
 
+    /// Rebuilds the file on disk. Nothing is kept in memory afterwards.
     fn reindex(&mut self, cx: &mut Context<Self>) {
         let home = self.home.clone();
-        let file = home.join(".cache/raix-files/search/index.bin");
+        let file = index_file(&home);
         cx.spawn(async move |this, cx| {
-            let cached = file.clone();
-            let old = cx.background_executor()
-                .spawn(async move { search::load(&cached).unwrap_or_default() }).await;
-            this.update(cx, |t, cx| { t.index = Arc::new(old); t.find(cx) }).ok();
-            let new = cx.background_executor().spawn(async move {
-                let entries = search::scan(&[home], true);
-                let _ = search::save(&file, &entries);
-                entries
+            let done = cx.background_executor().spawn(async move {
+                let result = search::save(&file, &search::scan(&[home], false));
+                *CACHE.lock().unwrap() = std::sync::Weak::new();
+                result
             }).await;
-            this.update(cx, |t, cx| { t.index = Arc::new(new); t.find(cx) }).ok();
+            this.update(cx, |t, cx| {
+                t.index = Arc::default();
+                if let Err(e) = done { t.status = e.to_string(); }
+                t.find(cx);
+                cx.notify();
+            }).ok();
         }).detach();
     }
 
@@ -242,14 +265,22 @@ impl Files {
         if self.mode != Mode::Palette { return; }
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
-        let (index, query, cancel) = (self.index.clone(), self.input.clone(), self.cancel.clone());
+        let (query, cancel) = (self.input.clone(), self.cancel.clone());
+        let file = index_file(&self.home);
         cx.spawn(async move |this, cx| {
             let flag = cancel.clone();
-            let found = cx.background_executor()
-                .spawn(async move { search::search(&index, &query, 100, &flag) }).await;
-            if !cancel.load(Ordering::Relaxed) {
-                this.update(cx, |t, cx| { t.results = found; t.picked = 0; cx.notify() }).ok();
-            }
+            let (index, found) = cx.background_executor().spawn(async move {
+                let index = shared_index(&file);
+                let found = search::search(&index, &query, 100, &flag);
+                (index, found)
+            }).await;
+            this.update(cx, |t, cx| {
+                if t.mode != Mode::Palette || cancel.load(Ordering::Relaxed) { return; }
+                t.index = index;
+                t.results = found;
+                t.picked = 0;
+                cx.notify();
+            }).ok();
         }).detach();
     }
 
@@ -265,7 +296,7 @@ impl Files {
         let typing = self.mode != Mode::Browse;
         let count = self.tabs.len();
         match key {
-            "escape" => { self.mode = Mode::Browse; self.refilter(); }
+            "escape" => { self.drop_index(); self.mode = Mode::Browse; self.refilter(); }
             "k" | "p" if ctrl => self.start(Mode::Palette),
             "f" if ctrl => self.start(Mode::Filter),
             "l" if ctrl => self.start(Mode::Location),
@@ -340,21 +371,22 @@ impl Files {
 
 fn main() {
     Application::new().run(|cx: &mut App| {
-        cx.open_window(WindowOptions { app_id: Some("raix-explorer".into()), ..Default::default() }, |window, cx| {
+        let options = WindowOptions { app_id: Some("raix-explorer".into()), ..Default::default() };
+        cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| {
                 let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is not set"));
                 let mut files = Files {
                     focus: cx.focus_handle(), scroll: UniformListScrollHandle::new(),
                     dir: home.clone(), tabs: vec![home.clone()], tab: 0, home,
                     back: vec![], forward: vec![], items: vec![], shown: vec![],
-                    selected: 0, cols: 1, grid: true, hidden: true, zoom: 1.,
+                    selected: 0, cols: 1, grid: true, hidden: false, zoom: 1.,
                     mode: Mode::Browse, input: String::new(), target: None,
                     clip: None, status: String::new(), index: Arc::default(),
                     results: vec![], picked: 0, cancel: Arc::default(),
                     side_on: true, info_on: true, side_w: 200., info_w: 260., drag: None,
                 };
                 files.load();
-                files.reindex(cx);
+                if !index_file(&files.home).exists() { files.reindex(cx); }
                 files
             });
             window.focus(&view.read(cx).focus);

@@ -8,15 +8,15 @@
       pkgs = nixpkgs.legacyPackages.${system};
       libs = with pkgs; [
         libxkbcommon wayland vulkan-loader fontconfig freetype
-        xorg.libxcb xorg.libX11 openssl zstd
+        libxcb libx11 openssl zstd
       ];
       tools = with pkgs; [ pkg-config cmake ];
       icons = with pkgs; [ adwaita-icon-theme hicolor-icon-theme ];
-      cargo = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+      manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
     in {
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = "raix-explorer";
-        version = cargo.package.version;
+        version = manifest.package.version;
         src = self;
         cargoLock.lockFile = ./Cargo.lock;
         nativeBuildInputs = tools ++ [ pkgs.makeWrapper ];
